@@ -1,5 +1,5 @@
 # 1×1 Convolution and Mini ResNet on CIFAR-10
-
+[English](README.md)
 <p align="center">
   <b>PyTorch · CIFAR-10 · 1×1 Convolution · Residual Block · Projection Shortcut · Mini ResNet</b>
 </p>
