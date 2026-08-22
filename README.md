@@ -369,8 +369,6 @@ CIFAR-10 classification 자체의 성능 최적화보다는 channel projection, 
 
 ## References
 
-* Kaiming He, Xiangyu Zhang, Shaoqing Ren, Jian Sun.
-  **Deep Residual Learning for Image Recognition.** CVPR 2016.
 
 * DeepLearning.AI, Convolutional Neural Networks — CNN Architecture Case Studies.
 
