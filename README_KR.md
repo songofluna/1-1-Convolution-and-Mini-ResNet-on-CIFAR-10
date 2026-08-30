@@ -1,658 +1,395 @@
-<p align="center">
-  <a href="README.md">English</a> |
-  <b>한국어</b>
-</p>
+# 1×1 Convolution and Mini ResNet on CIFAR-10
 
-# U-Net Skip Connection
-### Oxford-IIIT Pet Binary Segmentation
+[English](README.md)
 
 <p align="center">
-  <b>PyTorch · Oxford-IIIT Pet · Semantic Segmentation · Encoder–Decoder · U-Net · Skip Connection · IoU · Dice · Architecture Ablation</b>
+  <b>PyTorch · CIFAR-10 · 1×1 Convolution · Residual Block · Projection Shortcut · Mini ResNet</b>
 </p>
 
 ## Overview
 
-이 프로젝트에서는 Oxford-IIIT Pet dataset을 이용하여 binary semantic segmentation을 구현하고, **U-Net의 skip connection이 segmentation 성능을 실제로 개선하는지** 비교했다.
+이 프로젝트에서는 $1\times1$ convolution과 residual connection의 동작을 직접 확인한 뒤, 이를 이용해 작은 ResNet classifier를 구현하고 CIFAR-10에서 학습했다.
 
-이 프로젝트에서 확인하고자 한 질문은 다음과 같다.
+단순히 `torchvision.models.resnet`을 불러와 사용하는 데서 끝내지 않고, $1\times1$ convolution을 이용한 channel projection, identity shortcut, projection shortcut을 순서대로 직접 구현했다.
 
-> **Encoder에서 spatial information이 손실될 때, high-resolution feature를 skip connection으로 decoder에 전달하면 segmentation 성능이 실제로 향상되는가?**
+이후 두 종류의 shortcut을 하나의 reusable `ResidualBlock`으로 통합하고, residual block을 여러 stage에 쌓아 Mini ResNet을 구성했다.
 
-먼저 bottleneck resolution이 $32 \times 32$인 Encoder–Decoder와 U-Net을 비교했다.
+학습 시간을 줄이기 위해 CIFAR-10 training set 50,000개 중 10,000개의 sample만 사용했으며, 최종 model은 5 epoch 동안 학습했다.
 
-예상과 달리 두 model의 성능 차이는 거의 나타나지 않았다.
+프로젝트는 하나의 Jupyter Notebook으로 구성되어 있다.
 
-이에
+```text
+resnet-1x1-cifar10/
+├── README.md
+├── README_KR.md
+├── notebooks/
+│   └── 01_resnet_1x1.ipynb
+└── results/
+    └── figures/
+        ├── training_loss.png
+        └── training_accuracy.png
+```
 
-> **Bottleneck의 spatial resolution이 너무 높아 skip connection이 보완해야 할 spatial information loss가 충분히 크지 않은 것이 아닐까?**
+---
 
-라는 추가 가설을 세웠고, pooling stage를 하나 더 추가하여 bottleneck을 $16 \times 16$까지 압축한 Deep Baseline과 Deep U-Net을 다시 비교했다.
+## 01. 1×1 Convolution and Residual Blocks
 
-전체 실험 흐름은 다음과 같다.
+첫 번째 부분에서는 $1\times1$ convolution이 feature map에서 어떻게 동작하는지 확인하고, ResNet residual block의 주요 구성 요소를 단계적으로 구현했다.
+
+### 1×1 Convolution
+
+Input tensor의 shape를 `(4, 64, 32, 32)`로 설정하고, $64\rightarrow128$ channel projection을 수행하는 $1\times1$ convolution을 적용했다.
+
+```python
+nn.Conv2d(
+    in_channels=64,
+    out_channels=128,
+    kernel_size=1,
+    stride=1,
+    padding=0
+)
+```
+
+결과적으로 output shape는 `(4, 128, 32, 32)`이 되었다.
 
 ```mermaid
-flowchart TD
-    A["Oxford-IIIT Pet<br/>Binary Segmentation"]
-    B["Baseline Encoder–Decoder<br/>Bottleneck 32 × 32"]
-    C["U-Net<br/>Skip Connections"]
-    D["Qualitative Comparison<br/>Prediction Masks"]
-    E["IoU / Dice Evaluation"]
-    F["Similar Performance"]
-    G["New Hypothesis<br/>Spatial compression이 약한가?"]
-    H["Deep Baseline<br/>Bottleneck 16 × 16"]
-    I["Deep U-Net<br/>Bottleneck 16 × 16"]
-    J["Final Comparison"]
+flowchart LR
+    A["Input Feature Map<br/>64 × 32 × 32"]
+    B["1×1 Convolution<br/>64 → 128"]
+    C["Output Feature Map<br/>128 × 32 × 32"]
 
-    A --> B
-    A --> C
-    B --> D
-    C --> D
-    D --> E
-    E --> F
-    F --> G
-    G --> H
-    G --> I
-    H --> J
-    I --> J
+    A --> B --> C
 ```
 
----
+$1\times1$ convolution은 neighboring spatial position을 결합하지 않는다.
 
-## 1. Dataset
+대신 각 spatial location에서 channel 방향으로 linear transformation을 수행한다.
 
-Oxford-IIIT Pet dataset의 segmentation trimap을 사용했다.
-
-원본 trimap은 다음 세 label로 구성되어 있다.
-
-```text
-1 → Pet
-2 → Background
-3 → Border
-```
-
-본 프로젝트에서는 binary segmentation을 수행하기 위해 다음과 같이 변환했다.
-
-```text
-Pet                 → 1
-Background / Border → 0
-```
-
-모든 image와 mask는 $128 \times 128$로 resize했다.
-
-Image에는 `bilinear interpolation`을 사용했고, segmentation mask에는 class label이 interpolation 과정에서 변하지 않도록 `nearest-neighbor interpolation`을 사용했다.
-
-최종 tensor shape은 다음과 같다.
-
-```text
-Image : [3, 128, 128]
-Mask  : [1, 128, 128]
-```
-
-실제 image, original trimap, binary mask를 비교하면 다음과 같다.
-
-<p align="center">
-  <img src="results/figures/dataset_trimap.png" width="850">
-</p>
-
-이를 통해 original trimap을 binary segmentation target으로 변환하고, image와 mask를 함께 처리하는 data pipeline을 구성했다.
-
----
-
-## 2. Baseline Encoder–Decoder
-
-먼저 skip connection이 없는 간단한 Encoder–Decoder를 구현했다.
-
-```mermaid
-flowchart TD
-    A["Input<br/>3 × 128 × 128"]
-
-    B["ConvBlock<br/>3 → 32<br/>32 × 128 × 128"]
-    C["MaxPool<br/>32 × 64 × 64"]
-
-    D["ConvBlock<br/>32 → 64<br/>64 × 64 × 64"]
-    E["MaxPool<br/>64 × 32 × 32"]
-
-    F["Bottleneck<br/>ConvBlock 64 → 128<br/>128 × 32 × 32"]
-
-    G["ConvTranspose2d<br/>128 → 64<br/>64 × 64 × 64"]
-    H["ConvBlock<br/>64 → 64"]
-
-    I["ConvTranspose2d<br/>64 → 32<br/>32 × 128 × 128"]
-    J["ConvBlock<br/>32 → 32"]
-
-    K["1×1 Convolution<br/>32 → 1"]
-    L["Output Mask<br/>1 × 128 × 128"]
-
-    A --> B --> C --> D --> E --> F
-    F --> G --> H --> I --> J --> K --> L
-```
-
-Encoder에서는 pooling을 통해 spatial resolution을
-
-```text
-128 × 128
-    ↓
-64 × 64
-    ↓
-32 × 32
-```
-
-로 감소시켰다.
-
-Decoder에서는 `ConvTranspose2d`를 이용해 다시 $128 \times 128$ resolution까지 upsampling했다.
-
-Baseline에서는 decoder가 encoder의 intermediate feature를 직접 전달받지 않는다.
-
-따라서 segmentation mask를 복원하기 위해 bottleneck representation에 포함된 정보만을 사용한다.
-
----
-
-## 3. U-Net with Skip Connections
-
-다음으로 Baseline과 동일한 기본 encoder–decoder 구조에 skip connection을 추가했다.
-
-Encoder의 intermediate feature map을 저장한 뒤 동일한 spatial resolution을 가지는 decoder feature와 concatenate했다.
-
-첫 번째 decoder stage에서 upsampling된 feature의 shape은
+Spatial position $(i,j)$에서 channel vector를 $x_{i,j}$라고 하면,
 
 ```math
-[B, 64, 64, 64]
+z_{i,j}=Wx_{i,j}+b
 ```
 
-이고 encoder feature 역시
+로 해석할 수 있다.
+
+따라서 spatial resolution은 그대로 유지하면서 channel dimension만 변경할 수 있다.
+
+### Parameter Comparison
+
+동일한 $64\rightarrow128$ channel transformation에 대해 $1\times1$ convolution과 $3\times3$ convolution의 parameter 수를 비교했다.
+
+| Convolution | Weight Shape | Parameters |
+|---|---|---:|
+| $1\times1$ | `(128, 64, 1, 1)` | 8,320 |
+| $3\times3$ | `(128, 64, 3, 3)` | 73,856 |
+
+$1\times1$ convolution은 spatial neighborhood를 처리하지 않는 대신, 훨씬 적은 parameter로 channel dimension을 변환할 수 있다.
+
+### Identity Shortcut
+
+Input과 output tensor의 shape가 동일한 경우에는 입력 $x$를 shortcut branch로 그대로 전달했다.
+
+Residual branch가 $F(x)$를 학습한다면 block의 output은
 
 ```math
-[B, 64, 64, 64]
-```
-
-이다.
-
-두 tensor를 channel dimension으로 concatenate하면
-
-```math
-[B, 128, 64, 64]
+y=F(x)+x
 ```
 
 가 된다.
 
-PyTorch에서는 다음과 같이 구현했다.
+```mermaid
+flowchart LR
+    A["Input x<br/>64 × 32 × 32"]
+    B["3×3 Conv"]
+    C["BatchNorm + ReLU"]
+    D["3×3 Conv"]
+    E["BatchNorm"]
+    F["Identity"]
+    G["Add"]
+    H["ReLU"]
+    I["Output<br/>64 × 32 × 32"]
+
+    A --> B --> C --> D --> E --> G
+    A --> F --> G
+    G --> H --> I
+```
+
+Residual branch가 $F(x)\approx0$을 학습하면 block의 output은 $x$에 가까워진다.
+
+이를 통해 여러 layer를 통과하면서도 identity mapping을 비교적 쉽게 표현할 수 있다.
+
+### Projection Shortcut
+
+Residual branch에서 channel 수 또는 spatial resolution이 변경되면 원래 input과 직접 addition을 수행할 수 없다.
+
+예를 들어 다음과 같은 shape 변화가 있다고 하자.
+
+```math
+64\times32\times32
+\rightarrow
+128\times16\times16
+```
+
+이 경우 shortcut branch에도 $1\times1$ convolution을 적용하여 tensor shape를 맞췄다.
+
+```mermaid
+flowchart LR
+
+    subgraph A["Identity Shortcut"]
+        A1["64 × 32 × 32"]
+        A2["Residual Branch"]
+        A3["Identity"]
+        A4["Add"]
+        A5["64 × 32 × 32"]
+
+        A1 --> A2 --> A4
+        A1 --> A3 --> A4
+        A4 --> A5
+    end
+
+    subgraph B["Projection Shortcut"]
+        B1["64 × 32 × 32"]
+        B2["Residual Branch<br/>stride=2<br/>64 → 128"]
+        B3["1×1 Conv<br/>stride=2<br/>64 → 128"]
+        B4["Add"]
+        B5["128 × 16 × 16"]
+
+        B1 --> B2 --> B4
+        B1 --> B3 --> B4
+        B4 --> B5
+    end
+```
+
+Projection shortcut은
+
+```math
+y=F(x)+W_sx
+```
+
+형태로 표현할 수 있다.
+
+이때 $1\times1$ convolution은 channel projection과 spatial downsampling을 동시에 수행한다.
+
+### Reusable Residual Block
+
+Identity shortcut과 projection shortcut을 각각 별도로 구현한 뒤, 최종적으로 하나의 reusable `ResidualBlock`으로 통합했다.
 
 ```python
-d1 = torch.cat([d1, e2], dim=1)
+if stride != 1 or in_channels != out_channels:
+    self.shortcut = nn.Sequential(
+        nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=1,
+            stride=stride,
+            bias=False
+        ),
+        nn.BatchNorm2d(out_channels)
+    )
+else:
+    self.shortcut = nn.Identity()
 ```
 
-U-Net의 전체 구조는 다음과 같다.
+Input/output channel이 같고 stride가 1이면 identity shortcut을 사용했다.
 
-```mermaid
-flowchart TD
-    A["Input<br/>3 × 128 × 128"]
+반대로 tensor shape가 변경되는 경우에는 projection shortcut을 사용했다.
 
-    B["Encoder Block 1<br/>32 × 128 × 128"]
-    C["MaxPool<br/>32 × 64 × 64"]
+이를 통해 하나의 class로 다음과 같은 서로 다른 residual block을 표현할 수 있도록 했다.
 
-    D["Encoder Block 2<br/>64 × 64 × 64"]
-    E["MaxPool<br/>64 × 32 × 32"]
-
-    F["Bottleneck<br/>128 × 32 × 32"]
-
-    G["Upsample 1<br/>64 × 64 × 64"]
-    H["Concat<br/>64 + 64 = 128 channels"]
-    I["Decoder Block 1<br/>64 × 64 × 64"]
-
-    J["Upsample 2<br/>32 × 128 × 128"]
-    K["Concat<br/>32 + 32 = 64 channels"]
-    L["Decoder Block 2<br/>32 × 128 × 128"]
-
-    M["1×1 Convolution<br/>32 → 1"]
-    N["Output Mask<br/>1 × 128 × 128"]
-
-    A --> B --> C --> D --> E --> F
-    F --> G --> H --> I --> J --> K --> L --> M --> N
-
-    D -. "Skip Connection" .-> H
-    B -. "Skip Connection" .-> K
+```python
+ResidualBlock(64, 64, stride=1)
+ResidualBlock(64, 128, stride=2)
 ```
-
-실선은 일반적인 forward path를 나타내고, 점선은 encoder feature를 decoder로 직접 전달하는 skip connection을 나타낸다.
-
-첫 번째 skip connection에서는
-
-```text
-Decoder feature : 64 channels
-Encoder feature : 64 channels
-                      ↓
-Concatenate     : 128 channels
-```
-
-이 되고, 두 번째 skip connection에서는
-
-```text
-Decoder feature : 32 channels
-Encoder feature : 32 channels
-                      ↓
-Concatenate     : 64 channels
-```
-
-이 된다.
-
-Baseline과 U-Net의 핵심적인 차이는 다음과 같이 정리할 수 있다.
-
-```mermaid
-flowchart LR
-    subgraph A["Baseline"]
-        A1["Encoder"]
-        A2["Bottleneck"]
-        A3["Decoder"]
-
-        A1 --> A2 --> A3
-    end
-
-    subgraph B["U-Net"]
-        B1["Encoder"]
-        B2["Bottleneck"]
-        B3["Decoder"]
-
-        B1 --> B2 --> B3
-        B1 -. "High-resolution Features" .-> B3
-    end
-```
-
-Skip connection을 통해 decoder는 bottleneck representation뿐 아니라 encoder에서 추출한 high-resolution spatial feature를 직접 사용할 수 있다.
 
 ---
 
-## 4. Training
+## 02. Mini ResNet Training
 
-Baseline과 U-Net은 가능한 한 동일한 조건에서 학습했다.
+두 번째 부분에서는 직접 구현한 `ResidualBlock`을 여러 개 쌓아 CIFAR-10 classification을 위한 Mini ResNet을 구성하고 학습했다.
 
-| Setting | Value |
+### Dataset
+
+CIFAR-10은 `32 × 32` RGB image와 10개의 class로 구성된 image classification dataset이다.
+
+이번 실험에서는 학습 시간을 줄이기 위해 전체 50,000개의 training image 중 10,000개만 사용했다.
+
+Test set은 전체 10,000개를 사용했다.
+
+| Split | Samples |
+|---|---:|
+| Train | 10,000 |
+| Test | 10,000 |
+
+Image는 `ToTensor()`를 적용한 뒤 각 RGB channel에 대해 mean `0.5`, standard deviation `0.5`로 normalization했다.
+
+### Architecture
+
+Mini ResNet은 세 개의 residual stage로 구성했다.
+
+```mermaid
+flowchart TD
+    A["Input<br/>3 × 32 × 32"]
+    B["Stem<br/>3×3 Conv: 3 → 32<br/>BN + ReLU"]
+    C["Stage 1<br/>ResidualBlock 32 → 32 × 2<br/>32 × 32 × 32"]
+    D["Stage 2<br/>32 → 64<br/>Projection + Residual<br/>64 × 16 × 16"]
+    E["Stage 3<br/>64 → 128<br/>Projection + Residual<br/>128 × 8 × 8"]
+    F["Global Average Pooling<br/>128 × 1 × 1"]
+    G["Flatten<br/>128"]
+    H["Linear<br/>128 → 10"]
+
+    A --> B --> C --> D --> E --> F --> G --> H
+```
+
+Stage가 변경될 때마다 spatial resolution은 절반으로 줄이고 channel 수는 두 배로 늘렸다.
+
+```math
+32\times32
+\rightarrow
+16\times16
+\rightarrow
+8\times8
+```
+
+Channel dimension은 다음과 같이 증가시켰다.
+
+```math
+32
+\rightarrow
+64
+\rightarrow
+128
+```
+
+각 stage 내부에서는 동일한 channel width와 spatial resolution을 유지하는 residual block을 추가로 사용했다.
+
+### Shape Trace
+
+| Stage | Output Shape |
 |---|---|
-| Dataset | Oxford-IIIT Pet |
-| Task | Binary Semantic Segmentation |
-| Image Size | $128 \times 128$ |
-| Batch Size | 16 |
-| Loss | BCEWithLogitsLoss |
-| Optimizer | Adam |
-| Learning Rate | $10^{-3}$ |
-| Training Epochs | 약 20 |
-| Threshold | 0.5 |
+| Input | `3 × 32 × 32` |
+| Stem | `32 × 32 × 32` |
+| Stage 1 | `32 × 32 × 32` |
+| Stage 2 | `64 × 16 × 16` |
+| Stage 3 | `128 × 8 × 8` |
+| Global Average Pooling | `128 × 1 × 1` |
+| Flatten | `128` |
+| Linear | `10` |
 
-Model의 마지막 layer에서는 sigmoid를 적용하지 않고 raw logit을 출력했다.
+Global Average Pooling을 이용하여 각 channel의 spatial activation을 하나의 값으로 줄인 뒤 최종 linear classifier에 전달했다.
 
-각 pixel의 logit을 $z$라고 하면 inference 단계에서
+### Training Setup
 
-```math
-p = \sigma(z)
+```text
+Loss          : CrossEntropyLoss
+Optimizer     : Adam
+Learning rate : 0.001
+Epochs        : 5
+Batch size    : 128
+Train samples : 10,000
 ```
 
-를 계산한 뒤,
+Model 마지막에 Softmax를 따로 적용하지 않았다.
 
-```math
-\hat{y}
-=
-\begin{cases}
-1 & p \ge 0.5 \\
-0 & p < 0.5
-\end{cases}
-```
-
-를 이용하여 binary segmentation mask를 생성했다.
+`CrossEntropyLoss`가 raw logits를 직접 입력으로 받기 때문이다.
 
 ---
 
-## 5. Evaluation Metrics
+## Training Curves
 
-Segmentation 성능은 Mean IoU와 Mean Dice coefficient를 사용하여 평가했다.
-
-Prediction mask를 $\hat{Y}$, ground truth를 $Y$라고 하면 IoU는
-
-```math
-\mathrm{IoU}
-=
-\frac{|\hat{Y} \cap Y|}
-{|\hat{Y} \cup Y|}
-```
-
-로 정의했다.
-
-Dice coefficient는
-
-```math
-\mathrm{Dice}
-=
-\frac{2|\hat{Y} \cap Y|}
-{|\hat{Y}| + |Y|}
-```
-
-로 계산했다.
-
-각 test image마다 IoU와 Dice를 계산한 뒤 전체 test set에 대해 평균을 구했다.
-
----
-
-## 6. Shallow Architecture Results
-
-첫 번째 실험에서는 bottleneck resolution이 $32 \times 32$인 Baseline과 U-Net을 비교했다.
-
-| Model | Mean IoU | Mean Dice |
-|---|---:|---:|
-| Baseline Encoder–Decoder | **0.6863** | **0.8004** |
-| U-Net | 0.6823 | 0.7971 |
-
-예상과 달리 skip connection을 추가한 U-Net이 Baseline보다 높은 segmentation performance를 기록하지 않았다.
-
-두 model의 차이는 매우 작았으며 quantitative metric만으로 architecture의 우열을 판단하기 어려웠다.
-
-같은 test image에 대해 `Original / Ground Truth / Baseline / U-Net` prediction을 비교했다.
+### Loss
 
 <p align="center">
-  <img src="results/figures/shallow_predictions.png" width="950">
+  <img src="results/figures/training_loss.png" width="650">
 </p>
 
-Prediction을 살펴보면 두 model 모두 pet의 전체적인 위치와 silhouette는 비교적 잘 복원했다.
-
-그러나 두 model 모두 다음과 같은 오류를 보였다.
-
-- background의 일부를 pet으로 판단하는 false positive
-- 다리나 꼬리와 같은 얇은 구조의 손실
-- 실제 object보다 거친 boundary
-- 복잡한 background에서 foreground가 과도하게 확장되는 현상
-
-Qualitative result에서도 U-Net이 Baseline보다 일관되게 더 좋은 segmentation mask를 생성한다고 판단하기 어려웠다.
-
----
-
-## 7. Additional Ablation: Stronger Spatial Compression
-
-첫 번째 결과를 바탕으로 다음 가설을 세웠다.
-
-> **기존 Encoder가 너무 얕기 때문에 bottleneck에서도 spatial information이 충분히 남아 있으며, 이 때문에 skip connection의 장점이 작게 나타난 것이 아닐까?**
-
-이를 확인하기 위해 pooling stage를 하나 추가했다.
-
-```mermaid
-flowchart LR
-    subgraph A["Shallow Architecture"]
-        A1["Input<br/>128 × 128"]
-        A2["64 × 64"]
-        A3["Bottleneck<br/>32 × 32"]
-
-        A1 --> A2 --> A3
-    end
-
-    subgraph B["Deep Architecture"]
-        B1["Input<br/>128 × 128"]
-        B2["64 × 64"]
-        B3["32 × 32"]
-        B4["Bottleneck<br/>16 × 16"]
-
-        B1 --> B2 --> B3 --> B4
-    end
-```
-
-Deep architecture에서는 spatial resolution을
-
-```text
-128 × 128
-    ↓
-64 × 64
-    ↓
-32 × 32
-    ↓
-16 × 16
-```
-
-까지 감소시켰다.
-
-Channel progression은 다음과 같이 설정했다.
-
-```text
-Encoder
-
-3 → 32 → 64 → 128 → 256
-```
-
-Decoder에서는 반대로 channel을 감소시켰다.
-
-```text
-Decoder
-
-256 → 128 → 64 → 32 → 1
-```
-
-### Deep Baseline
-
-Deep Baseline은 추가된 encoder/decoder stage를 사용하지만 skip connection은 사용하지 않는다.
-
-```mermaid
-flowchart TD
-    A["Input<br/>3 × 128 × 128"]
-
-    B["Encoder 1<br/>32 × 128 × 128"]
-    C["MaxPool"]
-
-    D["Encoder 2<br/>64 × 64 × 64"]
-    E["MaxPool"]
-
-    F["Encoder 3<br/>128 × 32 × 32"]
-    G["MaxPool"]
-
-    H["Bottleneck<br/>256 × 16 × 16"]
-
-    I["Decoder 1<br/>128 × 32 × 32"]
-    J["Decoder 2<br/>64 × 64 × 64"]
-    K["Decoder 3<br/>32 × 128 × 128"]
-
-    L["Output<br/>1 × 128 × 128"]
-
-    A --> B --> C --> D --> E --> F --> G --> H
-    H --> I --> J --> K --> L
-```
-
-### Deep U-Net
-
-Deep U-Net은 동일한 encoder/decoder depth를 사용하면서 세 개의 skip connection을 추가했다.
-
-```mermaid
-flowchart TD
-    A["Input<br/>3 × 128 × 128"]
-
-    B["e1<br/>32 × 128 × 128"]
-    C["MaxPool"]
-
-    D["e2<br/>64 × 64 × 64"]
-    E["MaxPool"]
-
-    F["e3<br/>128 × 32 × 32"]
-    G["MaxPool"]
-
-    H["Bottleneck<br/>256 × 16 × 16"]
-
-    I["Upsample<br/>128 × 32 × 32"]
-    J["Concat e3<br/>256 channels"]
-    K["Decoder<br/>128 × 32 × 32"]
-
-    L["Upsample<br/>64 × 64 × 64"]
-    M["Concat e2<br/>128 channels"]
-    N["Decoder<br/>64 × 64 × 64"]
-
-    O["Upsample<br/>32 × 128 × 128"]
-    P["Concat e1<br/>64 channels"]
-    Q["Decoder<br/>32 × 128 × 128"]
-
-    R["Output<br/>1 × 128 × 128"]
-
-    A --> B --> C --> D --> E --> F --> G --> H
-    H --> I --> J --> K --> L --> M --> N --> O --> P --> Q --> R
-
-    F -. "Skip Connection" .-> J
-    D -. "Skip Connection" .-> M
-    B -. "Skip Connection" .-> P
-```
-
-Deep Baseline과 Deep U-Net은 동일한 encoder/decoder depth와 bottleneck resolution을 사용했다.
-
-두 deep model은 동일한 optimizer, learning rate, loss function을 사용하여 각각 10 epochs 동안 학습했다.
-
----
-
-## 8. Deep Architecture Results
-
-전체 test set에 대한 결과는 다음과 같았다.
-
-| Model | Mean IoU | Mean Dice |
-|---|---:|---:|
-| Deep Baseline | **0.7007** | **0.8102** |
-| Deep U-Net | 0.6927 | 0.8033 |
-
-Spatial compression을 더 강하게 만든 뒤에도 skip connection을 사용한 Deep U-Net이 Deep Baseline보다 높은 성능을 보이지 않았다.
-
-전체 네 model의 결과를 정리하면 다음과 같다.
-
-| Model | Mean IoU | Mean Dice |
-|---|---:|---:|
-| Baseline | 0.6863 | 0.8004 |
-| U-Net | 0.6823 | 0.7971 |
-| Deep Baseline | **0.7007** | **0.8102** |
-| Deep U-Net | 0.6927 | 0.8033 |
-
-전체 metric을 bar chart로 비교하면 다음과 같다.
+### Accuracy
 
 <p align="center">
-  <img src="results/figures/result_summary.png" width="900">
+  <img src="results/figures/training_accuracy.png" width="650">
 </p>
 
-이번 실행에서는 Deep architecture가 각각의 shallow architecture보다 높은 score를 기록했다.
+5 epoch 동안 training loss는 `1.6755 → 0.8982`로 감소했고, training accuracy는 `36.59% → 67.92%`로 증가했다.
 
-다만 shallow model과 deep model은 training epoch을 포함해 모든 실험 조건이 완전히 동일하지 않았으므로, 이 결과만으로 **depth 증가 자체가 성능 향상의 원인이라고 단정하지는 않았다.**
+10,000개의 training subset만 사용하고 짧게 학습했음에도 직접 구현한 residual architecture가 CIFAR-10에서 정상적으로 optimization되는 것을 확인했다.
 
 ---
 
-## 9. Results Summary
+## Final Results
 
-전체 실험 과정은 다음과 같이 정리할 수 있다.
+| Metric | Result |
+|---|---:|
+| Final Train Accuracy | **67.92%** |
+| Test Accuracy | **51.30%** |
+| Test Loss | **1.4657** |
 
-```mermaid
-flowchart TD
-    A["Initial Hypothesis<br/>Skip connection improves segmentation"]
+Training accuracy와 test accuracy 사이에는 약 `16.62%p`의 차이가 나타났다.
 
-    B["Shallow Baseline"]
-    C["Shallow U-Net"]
+이번 실험에서는 training set을 10,000개로 제한하고 5 epoch만 학습했다.
 
-    D["Similar IoU / Dice<br/>No clear advantage"]
+또한 data augmentation, learning-rate scheduling, weight decay 등의 추가적인 성능 최적화 기법은 적용하지 않았다.
 
-    E["New Hypothesis<br/>Spatial compression이 약한가?"]
+따라서 이 결과는 CIFAR-10에서 높은 classification accuracy를 얻기 위한 benchmark라기보다, 직접 구현한 residual architecture가 실제로 정상적으로 학습되는지 확인하기 위한 결과로 해석했다.
 
-    F["Deep Baseline<br/>16 × 16 bottleneck"]
-    G["Deep U-Net<br/>16 × 16 bottleneck"]
+---
 
-    H["Again similar IoU / Dice"]
+## What I Learned
 
-    I["No clear skip-connection improvement<br/>under this setup"]
+* $1\times1$ convolution을 channel-wise linear transformation으로 해석하는 방법
+* $1\times1$ convolution을 이용한 channel projection과 parameter reduction
+* $F(x)+x$ 형태의 identity shortcut 구현
+* Tensor shape가 달라질 때 $1\times1$ convolution으로 projection shortcut을 구성하는 방법
+* `nn.Identity()`와 `nn.Sequential()`을 이용해 reusable residual block을 구현하는 방법
+* Residual block의 depth와 feature channel width를 이용해 CNN architecture를 구성하는 방법
+* Spatial resolution을 줄이면서 channel 수를 증가시키는 CNN의 일반적인 stage design
+* Global Average Pooling을 이용한 convolutional feature aggregation
+* 직접 구현한 Mini ResNet을 CIFAR-10에서 학습하고 평가하는 과정
 
-    A --> B
-    A --> C
-    B --> D
-    C --> D
-    D --> E
-    E --> F
-    E --> G
-    F --> H
-    G --> H
-    H --> I
+---
+
+## Limitations
+
+이 프로젝트의 목적은 CIFAR-10에서 높은 classification accuracy를 얻는 것이 아니라, $1\times1$ convolution과 ResNet architecture를 직접 구현하고 그 동작을 확인하는 것이다.
+
+따라서 전체 50,000개의 training set 대신 10,000개의 subset만 사용했고, 학습도 5 epoch로 제한했다.
+
+Data augmentation, learning-rate scheduling, weight decay, deeper/wider architecture 등의 성능 개선 기법은 적용하지 않았다.
+
+또한 architecture depth와 width에 대한 systematic ablation은 수행하지 않았다.
+
+Mini ResNet의 `32 → 64 → 128` channel progression과 stage당 2개의 residual block은 계산량을 작게 유지하면서 ResNet의 기본 stage 구조를 확인하기 위해 선택했다.
+
+이러한 요소들은 이후 더 큰 ResNet이나 modern CNN architecture를 다룰 때 확장할 수 있다.
+
+---
+
+## Run
+
+필요한 주요 package는 다음과 같다.
+
+```bash
+pip install torch torchvision matplotlib
 ```
 
-즉 본 실험에서는 skip connection을 추가했을 때 일관된 segmentation performance improvement가 나타나지 않았다.
+Notebook:
 
----
-
-## 10. Discussion
-
-이번 실험 결과만으로 **skip connection이 segmentation에서 효과가 없다**고 결론 내릴 수는 없다.
-
-본 실험에는 몇 가지 제한이 존재한다.
-
-첫째, 사용한 architecture는 실제 original U-Net보다 훨씬 작은 compact network이다.
-
-둘째, segmentation loss로 `BCEWithLogitsLoss`만 사용했으며 Dice Loss와 같은 overlap-oriented objective는 사용하지 않았다.
-
-셋째, 각 architecture를 하나의 random initialization과 한 번의 training run으로만 평가했다.
-
-실험에서 관찰된 model 간 metric 차이는 모두 매우 작기 때문에 random initialization이나 stochastic optimization에 의해 순서가 바뀔 가능성이 있다.
-
-넷째, Deep architecture 실험은 첫 번째 shallow experiment의 test result를 확인한 이후 설계한 exploratory ablation이다.
-
-따라서 이 프로젝트의 test set은 엄밀한 의미에서 완전히 untouched final holdout으로 사용되지 않았다.
-
-보다 엄밀한 실험을 수행하려면 별도의 validation set을 구성하고 architecture 및 hyperparameter 결정은 validation set만을 사용한 뒤 test set은 마지막 한 번의 최종 평가에만 사용해야 한다.
-
-따라서 이번 프로젝트에서 내릴 수 있는 가장 적절한 결론은 다음과 같다.
-
-> **본 프로젝트에서 사용한 dataset, architecture, loss function 및 training condition에서는 skip connection으로 인한 추가적인 segmentation performance improvement를 명확하게 확인하지 못했다.**
-
----
-
-## 11. What I Learned
-
-이번 프로젝트에서는 U-Net을 단순히 구현하는 것보다 architecture의 구성 요소를 직접 비교하는 데 초점을 두었다.
-
-처음에는 skip connection을 추가하면 당연히 segmentation 성능이 좋아질 것으로 예상했다.
-
-하지만 실제 결과가 예상과 달랐고, 그 결과를 바탕으로 새로운 가설을 세웠다.
-
-```mermaid
-flowchart LR
-    A["Initial Hypothesis"]
-    B["Controlled Experiment"]
-    C["Unexpected Result"]
-    D["New Hypothesis"]
-    E["Additional Ablation"]
-    F["Result Interpretation"]
-
-    A --> B --> C --> D --> E --> F
+```text
+notebooks/01_resnet_1x1.ipynb
 ```
 
-직접 확인한 내용은 다음과 같다.
-
-- Oxford-IIIT Pet trimap의 구조
-- segmentation mask를 binary target으로 변환하는 방법
-- image와 mask에 서로 다른 interpolation을 사용하는 이유
-- Encoder–Decoder의 tensor shape 변화
-- `ConvTranspose2d`를 이용한 upsampling
-- U-Net skip connection의 구조
-- channel dimension을 기준으로 feature를 concatenate하는 방법
-- `BCEWithLogitsLoss`를 이용한 pixel-wise classification
-- sigmoid와 threshold를 이용한 binary mask 생성
-- IoU와 Dice coefficient 계산
-- qualitative result와 quantitative metric을 함께 비교하는 방법
-- architecture component를 통제하여 비교하는 ablation
-- 예상과 다른 결과를 바탕으로 새로운 가설을 만들고 다시 실험하는 과정
-
-추가 실험에서도 처음 가설을 지지하는 결과가 나타나지는 않았다.
-
-이를 통해 특정 architecture가 일반적으로 효과적이라는 사실과, 제한된 dataset 및 training setup에서 동일한 효과를 재현하는 것은 별개의 문제라는 점을 확인했다.
+CIFAR-10은 `torchvision.datasets.CIFAR10`을 통해 다운로드한다.
 
 ---
 
-## 12. Future Work
+## Project Scope
 
-보다 엄밀한 실험을 위해 다음과 같은 확장이 가능하다.
+이 repository는 **$1\times1$ convolution과 residual architecture의 구현**에 집중한다.
 
-- 여러 random seed에서 반복 학습 후 `mean ± standard deviation` 비교
-- Train / validation / test split 분리
-- BCE + Dice Loss 적용
-- Original U-Net에 가까운 encoder depth 사용
-- Data augmentation 적용
-- Boundary-specific metric 추가
-- 더 긴 training과 learning-rate scheduling 적용
+CIFAR-10 classification 자체의 성능 최적화보다는 channel projection, identity/projection shortcut, reusable residual block, stage-based Mini ResNet architecture를 하나의 작은 end-to-end project로 정리했다.
 
 ---
 
-## Final Result
+## References
 
-| Architecture | Skip Connection | Bottleneck | Mean IoU | Mean Dice |
-|---|:---:|:---:|---:|---:|
-| Baseline | ✗ | $32 \times 32$ | 0.6863 | 0.8004 |
-| U-Net | ✓ | $32 \times 32$ | 0.6823 | 0.7971 |
-| Deep Baseline | ✗ | $16 \times 16$ | **0.7007** | **0.8102** |
-| Deep U-Net | ✓ | $16 \times 16$ | 0.6927 | 0.8033 |
+* DeepLearning.AI, Convolutional Neural Networks — CNN Architecture Case Studies.
+* PyTorch Documentation — `Conv2d`, `BatchNorm2d`, `AdaptiveAvgPool2d`.
